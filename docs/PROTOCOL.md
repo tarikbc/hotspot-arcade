@@ -95,11 +95,14 @@ LittleFS flash partition** (not RAM), then returns to frame parsing. This mirror
 `sethtml <N>\n` + N bytes, generalized to named files. Bulk bytes need no escaping because
 the length is known.
 
-One size cap applies, on the **sender**: the Flipper reads the whole file into RAM to
-stream it, capped at `HA_FILE_MAX` (`hotspot_arcade_i.h`, 73728) — which MUST equal
-`CEIL` in `web/build.mjs`. An oversized file is refused loudly ("web asset too big")
-rather than truncated; when the pair once drifted, a silently clipped gzip served every
-phone a page whose scripts never arrived. The `bundled-assets` CI job asserts the pair.
+The Flipper checks the file size before sending `FILE_BEGIN`. Empty files and
+files larger than `HA_FILE_MAX` (73728 bytes, matching `CEIL` in `web/build.mjs`)
+are rejected. The sender reads up to 512 bytes at a time from the SD card and
+forwards them directly over UART. Chunk boundaries add no bytes to the wire.
+
+If a read fails mid-transfer, the sender fills the remaining raw byte count
+with zeros, sends `CLEAR_FILES` and reports an error without starting the AP.
+This lets the receiver return to framed mode for the next attempt.
 
 ### 1.4 Handshake (session start)
 
