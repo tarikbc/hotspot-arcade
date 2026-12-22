@@ -376,40 +376,8 @@ static void send_config(HotspotArcadeApp* app) {
     furi_string_free(j);
 }
 
-// Stream file asset[file_idx], or advance to SET_AP when all files are sent.
-static void send_next_file(HotspotArcadeApp* app) {
-    if(app->file_idx >= app->asset_count) {
-        // All files streamed: stream the content packs (as votable topics), then
-        // name the AP and start.
-        ha_content_stream_packs(app);
-        ha_proto_send_str(app->uart, HA_MSG_SET_AP, furi_string_get_cstr(app->ssid));
-        app->hs = HaHsSetAp;
-        return;
-    }
-    HaAsset* a = &app->assets[app->file_idx];
-    FuriString* path = furi_string_alloc();
-    furi_string_printf(path, "%s/%s", app->web_dir, a->file);
-    FuriString* content = furi_string_alloc();
-    // Read one byte past the cap so an oversized file is DETECTED, not silently
-    // truncated: a clipped gzip stream serves a page whose tail (all the scripts)
-    // never arrives, which looks like "the app is broken" on every phone with no
-    // error anywhere. Better to refuse loudly here.
-    bool ok = ha_storage_read_file(furi_string_get_cstr(path), content, HA_FILE_MAX + 1);
-    furi_string_free(path);
-    if(!ok) {
-        furi_string_set(app->status, "asset read err");
-        app->hs = HaHsErr;
-        furi_string_free(content);
-        return;
-    }
-    if(furi_string_size(content) > HA_FILE_MAX) {
-        furi_string_set(app->status, "web asset too big");
-        app->hs = HaHsErr;
-        furi_string_free(content);
-        return;
-    }
-    size_t total = furi_string_size(content);
-
+// The compressed page can be larger than the entire free heap on the Flipper.
+static bool stream_asset(HotspotArcadeApp* app, File* file, const HaAsset* a, size_t total) {
     // FILE_BEGIN payload: flags(1) pathlen(1) path mimelen(1) mime total(4 LE)
     uint8_t hdr[HA_ASSET_PATH + HA_ASSET_MIME + 8];
     size_t i = 0;
@@ -428,9 +396,51 @@ static void send_next_file(HotspotArcadeApp* app) {
     hdr[i++] = (uint8_t)((total >> 24) & 0xFF);
     ha_proto_send(app->uart, HA_MSG_FILE_BEGIN, hdr, i);
 
-    // Then the raw file bytes (unframed), as the protocol's bulk escape.
-    ha_uart_tx(app->uart, (const uint8_t*)furi_string_get_cstr(content), total);
-    furi_string_free(content);
+    // FILE_BEGIN puts the receiver in raw mode until exactly total bytes arrive.
+    uint8_t buf[512];
+    bool ok = true;
+    while(total) {
+        size_t want = total < sizeof(buf) ? total : sizeof(buf);
+        if(ok && storage_file_read(file, buf, want) != want) {
+            // No in-band abort is possible. Drain the promised length with zeros
+            // so the ESP can parse CLEAR_FILES and a later retry.
+            memset(buf, 0, sizeof(buf));
+            ok = false;
+        }
+        ha_uart_tx(app->uart, buf, want);
+        total -= want;
+    }
+    if(!ok) ha_proto_send(app->uart, HA_MSG_CLEAR_FILES, NULL, 0);
+    return ok;
+}
+
+// Stream file asset[file_idx], or advance to SET_AP when all files are sent.
+static void send_next_file(HotspotArcadeApp* app) {
+    if(app->file_idx >= app->asset_count) {
+        // All files streamed: stream the content packs (as votable topics), then
+        // name the AP and start.
+        ha_content_stream_packs(app);
+        ha_proto_send_str(app->uart, HA_MSG_SET_AP, furi_string_get_cstr(app->ssid));
+        app->hs = HaHsSetAp;
+        return;
+    }
+    HaAsset* a = &app->assets[app->file_idx];
+    FuriString* path = furi_string_alloc();
+    furi_string_printf(path, "%s/%s", app->web_dir, a->file);
+    Storage* storage = furi_record_open(RECORD_STORAGE);
+    File* file = storage_file_alloc(storage);
+    bool opened =
+        storage_file_open(file, furi_string_get_cstr(path), FSAM_READ, FSOM_OPEN_EXISTING);
+    furi_string_free(path);
+    uint64_t size = opened ? storage_file_size(file) : 0;
+    bool ok = size && size <= HA_FILE_MAX && stream_asset(app, file, a, (size_t)size);
+    storage_file_close(file);
+    storage_file_free(file);
+    furi_record_close(RECORD_STORAGE);
+    if(!ok) {
+        app->hs = HaHsErr;
+        furi_string_set(app->status, size > HA_FILE_MAX ? "web asset too big" : "asset read err");
+    }
 }
 
 static void start_handshake(HotspotArcadeApp* app) {
@@ -479,6 +489,8 @@ void ha_session_stop(HotspotArcadeApp* app) {
 // ---------------- STATUS handling (drives the handshake) ----------------
 
 static void on_status(HotspotArcadeApp* app, const char* tok) {
+    // Late fok/cleared replies must not hide a local asset error.
+    if(app->hs == HaHsErr) return;
     furi_string_set(app->status, tok);
     // A valid framed STATUS means the board speaks our protocol: reset the
     // handshake watchdog. (Wrong/absent firmware never gets here, so the watchdog
